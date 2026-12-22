@@ -2346,14 +2346,109 @@ function dbgURL(getRGB,w,h){
   for(let i=0;i<w*h;i++){const c=getRGB(i);im.data[i*4]=c[0];im.data[i*4+1]=c[1];im.data[i*4+2]=c[2];im.data[i*4+3]=255}
   cx.putImageData(im,0,0);return cv.toDataURL('image/png');
 }
-function cartoonize(img,opts){
-  opts=opts||{};
-  const MAX=560;
-  const sc=Math.min(1,MAX/Math.max(img.width,img.height));
+
+/* ---------- كشف الوش: مساحة لون البشرة الأكبر في النص العلوي ---------- */
+function findFace(img){
+  const S=200;
+  const sc=Math.min(1,S/Math.max(img.width,img.height));
   const w=Math.max(8,Math.round(img.width*sc)),h=Math.max(8,Math.round(img.height*sc));
   const cv=document.createElement('canvas');cv.width=w;cv.height=h;
+  const cx=cv.getContext('2d',{willReadFrequently:true});
+  cx.drawImage(img,0,0,w,h);
+  const d=cx.getImageData(0,0,w,h).data;
+  const mask=new Uint8Array(w*h);
+  for(let i=0;i<w*h;i++){
+    const r=d[i*4],g2=d[i*4+1],b=d[i*4+2];
+    const mx=Math.max(r,g2,b),mn=Math.min(r,g2,b);
+    if(r>80&&g2>30&&b>15&&mx-mn>12&&r>g2&&r>b&&(r-g2)>8)mask[i]=1;
+  }
+  for(let y=0;y<h;y++){let n=0;for(let x=0;x<w;x++)n+=mask[y*w+x];if(n>w*0.62)for(let x=0;x<w;x++)mask[y*w+x]=0;}
+  for(let x=0;x<w;x++){let n=0;for(let y=0;y<h;y++)n+=mask[y*w+x];if(n>h*0.62)for(let y=0;y<h;y++)mask[y*w+x]=0;}
+  const comps=connected(mask,w,h);
+  try{window.__FD=comps.filter(c=>c.area>w*h*0.001).map(c=>{const bw=c.maxx-c.minx+1,bh=c.maxy-c.miny+1;return{a:c.area,x:c.minx,y:c.miny,w:bw,h:bh,ar:+(bw/bh).toFixed(2),fill:+(c.area/(bw*bh)).toFixed(2),L:c.L}}).sort((a,b)=>b.a-a.a).slice(0,8)}catch(e){}
+  let best=null;
+  for(const c of comps){
+    if(c.L!==1)continue;
+    const bw=c.maxx-c.minx+1,bh=c.maxy-c.miny+1;
+    if(c.area<w*h*0.0015)continue;
+    if(c.miny>h*0.62)continue;
+    if(bw<6||bh<6)continue;
+    const ar=bw/bh;
+    if(ar<0.30||ar>1.8)continue;
+    const fill=c.area/(bw*bh);
+    if(fill<0.30)continue;
+    if(bw>w*0.6)continue;
+    const score=c.area*fill*(1-c.miny/h*0.5);
+    if(!best||score>best.score)best={c,score,bw,bh};
+  }
+  if(!best)return null;
+  const c=best.c;
+  const bw=(c.maxx-c.minx+1),bh=(c.maxy-c.miny+1);
+  const yLim=c.miny+bh*0.40;
+  let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9,n2=0;
+  for(const q of c.px){
+    const x=q%w,y=(q-x)/w;
+    if(y>yLim)continue;
+    n2++;
+    if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+  }
+  if(n2<20){x0=c.minx;x1=c.maxx;y0=c.miny;y1=Math.min(c.maxy,c.miny+bh*0.4)}
+  const fw=Math.max(6,x1-x0+1),fh=Math.max(6,y1-y0+1);
+  return {x:x0/sc,y:y0/sc,w:fw/sc,h:fh/sc};
+}
+function expandCrop(face,img){
+  const cx=face.x+face.w/2,cy=face.y+face.h/2;
+  let cw=Math.max(face.w*2.4,face.h*2.2,img.width*0.26);
+  let ch=cw*1.28;
+  // الوش يبقى في التلت الأعلى من الكادر
+  let x=cx-cw/2,y=cy-ch*0.34;
+  if(x<0)x=0; if(y<0)y=0;
+  if(x+cw>img.width)cw=img.width-x;
+  if(y+ch>img.height)ch=img.height-y;
+  return {x:Math.round(x),y:Math.round(y),w:Math.round(cw),h:Math.round(ch)};
+}
+function frameBg(img,crop){
+  // لون الخلفية: متوسط اللي بره كادر الوش
+  const S=90;
+  const sc=Math.min(1,S/Math.max(img.width,img.height));
+  const w=Math.round(img.width*sc),h=Math.round(img.height*sc);
+  const cv=document.createElement('canvas');cv.width=w;cv.height=h;
+  const cx=cv.getContext('2d',{willReadFrequently:true});
+  cx.drawImage(img,0,0,w,h);
+  const d=cx.getImageData(0,0,w,h).data;
+  let r=0,g2=0,b=0,n=0;
+  for(let i=0;i<w*h;i++){
+    const x=(i%w)/sc,y=Math.floor(i/w)/sc;
+    const inside=x>=crop.x&&x<=crop.x+crop.w&&y>=crop.y&&y<=crop.y+crop.h;
+    if(inside)continue;
+    r+=d[i*4];g2+=d[i*4+1];b+=d[i*4+2];n++;
+  }
+  if(!n)return '#ffffff';
+  return hexOf(r/n,g2/n,b/n);
+}
+function cartoonWithFace(img,opts){
+  opts=opts||{};
+  const face=findFace(img);
+  // لو الوش صغير أوي في الصورة (جسم كامل) التكبير هيبوّظ: نرجّع الصورة كلها
+  if(!face||face.w<img.width*0.18||face.w<40)return Object.assign(cartoonize(img,opts),{face:null});
+  const crop=expandCrop(face,img);
+  const bg=frameBg(img,crop);
+  const dest={x:0,y:0,w:AR,h:AR};
+  const r=cartoonize(img,Object.assign({},opts,{crop,dest,maxSide:760,minRegion:(opts.minRegion||0.0008)*1.4}));
+  const bgObj=mkPath(rectSubs(0,0,AR,AR,0),{name:'خلفية',fill:bg,stroke:null,width:0});
+  bgObj.tool='rect';bgObj.grad=null;
+  const objs=[bgObj].concat(r.objs);
+  return {objs,bg,face,crop,stats:Object.assign({},r.stats,{faceBox:face,crop})};
+}
+function cartoonize(img,opts){
+  opts=opts||{};
+  const crop=opts.crop||{x:0,y:0,w:img.width,h:img.height};
+  const MAX=opts.maxSide||560;
+  const sc=Math.min(1,MAX/Math.max(crop.w,crop.h));
+  const w=Math.max(8,Math.round(crop.w*sc)),h=Math.max(8,Math.round(crop.h*sc));
+  const cv=document.createElement('canvas');cv.width=w;cv.height=h;
   const cx2=cv.getContext('2d',{willReadFrequently:true});
-  cx2.drawImage(img,0,0,w,h);
+  cx2.drawImage(img,crop.x,crop.y,crop.w,crop.h,0,0,w,h);
   const px=cx2.getImageData(0,0,w,h).data;
 
   // 1) تنعيم حافظ للحواف
@@ -2430,12 +2525,26 @@ function cartoonize(img,opts){
   if(opts.debug)window.__CDBG.quant=dbgURL(i=>{const c=palette[lab[i]];return [c.r,c.g,c.b]},w,h);
   // 5) قاعدة أقل مساحة: المناطق الصغيرة تندمج في جارها الأقرب لونًا،
   //    وكل دمج بيعيد حساب المناطق المتصلة فمفيش منطقة متقطّعة
-  const minA=Math.max(40,Math.round(w*h*(opts.minRegion||0.0016)));
+  const minA=Math.max(24,Math.round(w*h*(opts.minRegion||0.0008)));
   const target=clamp(opts.pieces||40,8,52);
   let comps=connected(lab,w,h);
   for(let guard=0;guard<600;guard++){
     if(!comps.length)break;
-    const small=comps.filter(c=>c.area<minA||Math.min(c.maxx-c.minx,c.maxy-c.miny)<5);
+    const big=comps.reduce((a,b)=>a.area>b.area?a:b);
+    const featMax=Math.max(10,Math.round(Math.min(w,h)*0.18));
+    const isFeature=c=>{
+      const bw=c.maxx-c.minx+1,bh=c.maxy-c.miny+1;
+      if(bw<6||bh<6)return false;
+      if(bw>featMax||bh>featMax)return false;
+      return labDist(cent[c.L],cent[big.L])>14;   // لون مختلف بوضوح = تفصيلة (عيون، نضارة، شعر)
+    };
+    const small=comps.filter(c=>{
+      if(c===big)return false;
+      if(c.area<minA)return isFeature(c)?false:true;
+      if(Math.min(c.maxx-c.minx,c.maxy-c.miny)<5)return true;
+      if(c.area<minA*5&&labDist(cent[c.L],cent[big.L])<11)return true;
+      return false;
+    });
     const over=comps.length>target;
     if(!small.length&&!over)break;
     let victim;
@@ -2452,8 +2561,10 @@ function cartoonize(img,opts){
   if(!comps.length)throw new Error('مش لاقي أشكال واضحة في الصورة');
 
   // 6) الكونتورات: ناعمة، ومن غير شوك قصيرة
-  const pad=0.05*AR,fit=Math.min((AR-2*pad)/w,(AR-2*pad)/h);
-  const ox=(AR-w*fit)/2,oy=(AR-h*fit)/2;
+  const dest=opts.dest||{x:0,y:0,w:AR,h:AR};
+  const pad=opts.dest?0:0.05*AR;
+  const fit=Math.min((dest.w-2*pad)/w,(dest.h-2*pad)/h);
+  const ox=dest.x+(dest.w-w*fit)/2,oy=dest.y+(dest.h-h*fit)/2;
   const toArt=p=>({x:ox+p.x*fit,y:oy+p.y*fit});
   comps.sort((a,b)=>b.area-a.area);
   const fills=[],lines=[];
@@ -2463,8 +2574,9 @@ function cartoonize(img,opts){
     let polys=traceMS(mask,w,h);
     if(!polys.length)continue;
     polys.sort((a,b)=>b.length-a.length);
-    let poly=chaikin(polys[0],2);
-    poly=simplifyPts(poly,0.9);
+    let poly=chaikin(polys[0],3);
+    poly=simplifyPts(poly,2.2);
+    poly=chaikin(poly,1);
     if(poly.length<3)continue;
     const col=palette[r.L];
     const hex=hexOf(col.r,col.g,col.b);
@@ -2925,10 +3037,10 @@ function importFile(f){
     setTimeout(()=>{
       loadImg(f).then(im=>{
         const t0=performance.now();
-        const r=cartoonize(im,{colors:+(($('traceColors')||{}).value||10)});
+        const r=cartoonWithFace(im,{colors:+(($('traceColors')||{}).value||10)});
         const ms=Math.round(performance.now()-t0);
         busy('');
-        applyImport(r.objs,r.bg,`كارتون من صورة حقيقية: ${r.stats.fills} مساحة + ${r.stats.lines} خط = ${r.objs.length} قطعة، البالِت ${r.stats.palette} لون، الحساب ${ms} مللي.`);
+        applyImport(r.objs,r.bg,`كارتون من صورة حقيقية: ${r.stats.fills} مساحة + ${r.stats.lines} خط = ${r.objs.length} قطعة، البالِت ${r.stats.palette} لون، الحساب ${ms} مللي.`+(r.face?' اتقصّ الوش على 760 بكسل.':' مفيش وش واضح، اشتغلت على الصورة كلها.'));
       }).catch(e=>{busy('');setMsg('الصورة: '+e.message,'bad')});
     },30);
     return;
@@ -3237,7 +3349,7 @@ function init(){
   try{if(document.fonts&&document.fonts.load)document.fonts.load('900 100px Cairo','ق').then(()=>drawApp(),()=>{})}catch(e){}
   window.LS={
     logo,E,get L(){return L},get HIT(){return HIT},
-    drawApp,prepareAll,cartoonize,total,objectsFromSVG,applyImport,
+    drawApp,prepareAll,cartoonize,cartoonWithFace,findFace,total,objectsFromSVG,applyImport,
     play,pause,seek,paintPlayback,tipAt,controlPos,EVENTS:()=>EVENTS,
     clickKind,objBounds,path2dOf,setT:v=>{T=v},getT:()=>T,
     isPlaying:()=>PLAYING,commit,beg:begin,undo,redo,
