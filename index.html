@@ -2241,6 +2241,56 @@ const labDist=(a,b)=>Math.sqrt((a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2);
 
 
 
+
+/* كونتور على حدود البكسلات بحواف موجّهة: مفيش تقاطع ذاتي ولا شوك */
+function traceMS(mask,w,h){
+  const at=(x,y)=>(x<0||y<0||x>=w||y>=h)?0:mask[y*w+x];
+  const K=(x,y)=>x+','+y;
+  const next=new Map();
+  const E=(x1,y1,x2,y2)=>{
+    const k=K(x1,y1);
+    if(!next.has(k))next.set(k,[]);
+    next.get(k).push([x2,y2]);
+  };
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    if(!mask[y*w+x])continue;
+    if(!at(x,y-1))E(x,y,x+1,y);
+    if(!at(x+1,y))E(x+1,y,x+1,y+1);
+    if(!at(x,y+1))E(x+1,y+1,x,y+1);
+    if(!at(x-1,y))E(x,y+1,x,y);
+  }
+  const loops=[];
+  for(const [k0,l0] of next){
+    while(l0&&l0.length){
+      const parts=k0.split(',');
+      const sx=Number(parts[0]),sy=Number(parts[1]);
+      let cx=sx,cy=sy;
+      const loop=[[cx,cy]];
+      for(let g=0;g<w*h*4;g++){
+        const l=next.get(K(cx,cy));
+        if(!l||!l.length)break;
+        let idx=0;
+        if(l.length>1){
+          const pv=loop[Math.max(0,loop.length-2)];
+          const dx=cx-pv[0],dy=cy-pv[1];
+          let best=1e9;
+          l.forEach((c2,i)=>{
+            const ex=c2[0]-cx,ey=c2[1]-cy;
+            const cross=dx*ey-dy*ex;
+            if(cross<best){best=cross;idx=i}
+          });
+        }
+        const nx=l.splice(idx,1)[0];
+        cx=nx[0];cy=nx[1];
+        loop.push([cx,cy]);
+        if(cx===sx&&cy===sy)break;
+      }
+      if(loop.length>7)loops.push(loop.map(q=>({x:q[0],y:q[1]})));
+    }
+  }
+  loops.sort((a2,b2)=>b2.length-a2.length);
+  return loops;
+}
 function traceMask(mask,w,h){
   const seen=new Uint8Array(w*h),out=[];
   const D=[[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]];
@@ -2290,6 +2340,12 @@ function medianCut(samples,K){
   });
 }
 /* ---------- مسار الكارتون ---------- */
+function dbgURL(getRGB,w,h){
+  const cv=document.createElement('canvas');cv.width=w;cv.height=h;
+  const cx=cv.getContext('2d');const im=cx.createImageData(w,h);
+  for(let i=0;i<w*h;i++){const c=getRGB(i);im.data[i*4]=c[0];im.data[i*4+1]=c[1];im.data[i*4+2]=c[2];im.data[i*4+3]=255}
+  cx.putImageData(im,0,0);return cv.toDataURL('image/png');
+}
 function cartoonize(img,opts){
   opts=opts||{};
   const MAX=560;
@@ -2303,71 +2359,61 @@ function cartoonize(img,opts){
   // 1) تنعيم حافظ للحواف
   const raw=new Float32Array(w*h*3);
   for(let i=0;i<w*h;i++){raw[i*3]=px[i*4];raw[i*3+1]=px[i*4+1];raw[i*3+2]=px[i*4+2]}
-  const sm=bilateral(raw,w,h,3,44,3);
+  const sm=bilateral(raw,w,h,5,62,3);
 
-  // 2) بالِت مختار للفصل (Lab) + k-means
-  for(let i=0;i<w*h;i++){
-    const L0=0.299*sm[i*3]+0.587*sm[i*3+1]+0.114*sm[i*3+2];
-    for(let c=0;c<3;c++){
-      const v=sm[i*3+c];
-      let nv=L0+(v-L0)*1.35;
-      nv=(nv-128)*1.18+128;
-      sm[i*3+c]=clamp(nv,0,255);
+  // 2) تباين محلي
+  {
+    const lum=new Float32Array(w*h);
+    for(let i=0;i<w*h;i++)lum[i]=0.299*sm[i*3]+0.587*sm[i*3+1]+0.114*sm[i*3+2];
+    const R=Math.max(4,Math.round(Math.min(w,h)/12));
+    const mean=boxBlur(lum,w,h,R);
+    for(let i=0;i<w*h;i++){
+      const d=clamp((lum[i]-mean[i])*1.75,-80,80);
+      for(let c=0;c<3;c++)sm[i*3+c]=clamp(sm[i*3+c]+d,0,255);
     }
   }
-  const K=clamp(opts.colors||12,4,20);
-  const samples=[];
+  if(opts.debug)window.__CDBG={sm:dbgURL(i=>[sm[i*3],sm[i*3+1],sm[i*3+2]],w,h),w,h};
+  // 3) بالِت موزّع
+  const K=clamp(opts.colors||9,5,16);
+  const KK=Math.min(24,K*2);
+  const samples=[],pos=[];
   const stepS=Math.max(1,Math.floor((w*h)/9000));
-  for(let i=0;i<w*h;i+=stepS)samples.push([sm[i*3],sm[i*3+1],sm[i*3+2]]);
-  let cent=medianCut(samples,K);
+  for(let i=0;i<w*h;i+=stepS){samples.push([sm[i*3],sm[i*3+1],sm[i*3+2]]);pos.push([(i%w)/w,Math.floor(i/w)/h])}
+  let cent=medianCut(samples,KK);
   for(let it=0;it<7;it++){
-    const sum=cent.map(()=>[0,0,0,0]);
-    for(const s2 of samples){
-      const L2=srgb2lab(s2[0],s2[1],s2[2]);
+    const sum=cent.map(()=>[0,0,0,0,0,0]);
+    for(let t=0;t<samples.length;t++){
+      const s2=samples[t],L2=srgb2lab(s2[0],s2[1],s2[2]);
       let bi=0,bd=1e18;
       for(let k=0;k<cent.length;k++){const d=labDist(L2,cent[k]);if(d<bd){bd=d;bi=k}}
       sum[bi][0]+=s2[0];sum[bi][1]+=s2[1];sum[bi][2]+=s2[2];sum[bi][3]++;
+      sum[bi][4]+=pos[t][0];sum[bi][5]+=pos[t][1];
     }
     cent=cent.map((c,k)=>sum[k][3]?srgb2lab(sum[k][0]/sum[k][3],sum[k][1]/sum[k][3],sum[k][2]/sum[k][3]):c);
+    for(let k=0;k<cent.length;k++){
+      cent[k]._n=sum[k][3];
+      cent[k]._x=sum[k][3]?sum[k][4]/sum[k][3]:0;
+      cent[k]._y=sum[k][3]?sum[k][5]/sum[k][3]:0;
+    }
   }
-  // ألوان متقاربة جدًا: الأقل استخدامًا يتبدّل بأبعد بكسل
-  const pop=cent.map(()=>0);
-  for(const s2 of samples){
-    const L2=srgb2lab(s2[0],s2[1],s2[2]);let bi=0,bd=1e18;
-    for(let k=0;k<cent.length;k++){const d=labDist(L2,cent[k]);if(d<bd){bd=d;bi=k}}
-    pop[bi]++;
-  }
-  for(let pass=0;pass<2;pass++)for(let a=0;a<cent.length;a++)for(let b=a+1;b<cent.length;b++){
-    if(labDist(cent[a],cent[b])<10){
-      const dead=pop[a]<pop[b]?a:b;
-      let best=null,bd=-1;
-      for(let t=0;t<samples.length;t+=5){
-        const L2=srgb2lab(samples[t][0],samples[t][1],samples[t][2]);
-        let md=1e18;
-        for(let k=0;k<cent.length;k++)md=Math.min(md,labDist(L2,cent[k]));
-        if(md>bd){bd=md;best=L2}
+  const cand=cent.filter(c=>c._n>0).map(c=>({c:[c[0],c[1],c[2]],n:c._n,x:c._x,y:c._y})).sort((a2,b2)=>b2.n-a2.n);
+  const kept=cand.length?[cand[0]]:[];
+  const pool=cand.slice(1);
+  while(kept.length<K&&pool.length){
+    let bi=0,best=-1;
+    pool.forEach((o,i)=>{
+      let mc=1e18,ms=1e18;
+      for(const k of kept){
+        mc=Math.min(mc,labDist(k.c,o.c));
+        ms=Math.min(ms,Math.hypot(k.x-o.x,k.y-o.y));
       }
-      if(best)cent[dead]=best;
-    }
+      const score=mc*(0.35+ms);
+      if(score>best){best=score;bi=i}
+    });
+    if(best<=0)break;
+    kept.push(pool[bi]);pool.splice(bi,1);
   }
-  {
-    // اختيار بعيد-عن-الأقرب: كل لون جديد هو الأبعد عن البالِت الحالي (فصل مش تكرار)
-    const order=cent.map((c,i)=>({c,i,n:pop[i]})).sort((a,b)=>b.n-a.n);
-    const kept=[order[0].c];
-    const pool=order.slice(1);
-    while(kept.length<K&&pool.length){
-      let bi=0,bd=-1;
-      pool.forEach((o,i)=>{
-        let md=1e18;
-        for(const k of kept)md=Math.min(md,labDist(k,o.c));
-        const score=md*Math.pow(1+Math.log(1+o.n),0.25);
-        if(score>bd){bd=score;bi=i}
-      });
-      if(bd<=0)break;
-      kept.push(pool[bi].c);pool.splice(bi,1);
-    }
-    cent=kept;
-  }
+  cent=kept.map(k=>k.c);
   const palette=cent.map(lab2rgb);
 
   // 3) تسمية البكسلات
@@ -2381,10 +2427,11 @@ function cartoonize(img,opts){
   // 4) فلتر أغلبية 3×3 مرتين: مساحات مسطّحة بدون بقع بكسل
   for(let pass=0;pass<2;pass++)lab=modeFilter(lab,w,h,K);
 
+  if(opts.debug)window.__CDBG.quant=dbgURL(i=>{const c=palette[lab[i]];return [c.r,c.g,c.b]},w,h);
   // 5) قاعدة أقل مساحة: المناطق الصغيرة تندمج في جارها الأقرب لونًا،
   //    وكل دمج بيعيد حساب المناطق المتصلة فمفيش منطقة متقطّعة
-  const minA=Math.max(45,Math.round(w*h*(opts.minRegion||0.0032)));
-  const target=clamp(opts.pieces||26,8,44);
+  const minA=Math.max(40,Math.round(w*h*(opts.minRegion||0.0016)));
+  const target=clamp(opts.pieces||40,8,52);
   let comps=connected(lab,w,h);
   for(let guard=0;guard<600;guard++){
     if(!comps.length)break;
@@ -2399,6 +2446,9 @@ function cartoonize(img,opts){
     for(const q of victim.px)lab[q]=best;
     comps=connected(lab,w,h);
   }
+  // تنعيم حدود المناطق بعد الدمج: بيشيل الأصابع الرفيعة اللي بيعملها الدمج
+  lab=modeFilter(lab,w,h,K,2);
+  comps=connected(lab,w,h);
   if(!comps.length)throw new Error('مش لاقي أشكال واضحة في الصورة');
 
   // 6) الكونتورات: ناعمة، ومن غير شوك قصيرة
@@ -2410,11 +2460,11 @@ function cartoonize(img,opts){
   for(const r of comps){
     const mask=new Uint8Array(w*h);
     for(const q of r.px)mask[q]=1;
-    let polys=traceMask(mask,w,h);
+    let polys=traceMS(mask,w,h);
     if(!polys.length)continue;
     polys.sort((a,b)=>b.length-a.length);
-    let poly=chaikin(polys[0],3);
-    poly=simplifyPts(poly,1.4);
+    let poly=chaikin(polys[0],2);
+    poly=simplifyPts(poly,0.9);
     if(poly.length<3)continue;
     const col=palette[r.L];
     const hex=hexOf(col.r,col.g,col.b);
@@ -2426,9 +2476,10 @@ function cartoonize(img,opts){
     const nodes=poly.map(p=>({x:toArt(p).x,y:toArt(p).y,ix:null,iy:null,ox:null,oy:null}));
     fills.push({nodes,tool,hex,area:r.area,
       rect:{x:ox+r.minx*fit,y:oy+r.miny*fit,w:bw*fit,h:bh*fit}});
+    const isBg=(r===comps[0]);
     const perim=poly.reduce((acc,p2,i2)=>{const q2=poly[(i2+1)%poly.length];return acc+Math.hypot(q2.x-p2.x,q2.y-p2.y)},0);
     const thin=perim>0?(r.area/perim):0;
-    if(r.area>=minA*1.2&&thin>1.2)lines.push({nodes:nodes.map(n=>({...n})),area:r.area});
+    if(!isBg&&r.area>=minA*1.5&&thin>1.4)lines.push({nodes:nodes.map(n=>({...n})),area:r.area});
   }
   if(!fills.length)throw new Error('مش لاقي أشكال واضحة في الصورة');
 
@@ -2447,7 +2498,7 @@ function cartoonize(img,opts){
     out.push(o);
   }
   for(const l of lines){
-    const o=mkPath([{closed:true,nodes:l.nodes}],{name:'خط الكارتون',fill:null,stroke:'#20201e',width:Math.max(3,AR*0.0036),cap:'round'});
+    const o=mkPath([{closed:true,nodes:l.nodes}],{name:'خط الكارتون',fill:null,stroke:'#20201e',width:Math.max(4,AR*0.0046),cap:'round'});
     o.tool='pen';o.grad=null;
     out.push(o);
   }
@@ -2463,12 +2514,13 @@ function lab2rgb(c){
   const gam=v=>{v=clamp(v,0,1);return 255*(v<=0.0031308?v*12.92:1.055*Math.pow(v,1/2.4)-0.055)};
   return {r:gam(R),g:gam(G),b:gam(B)};
 }
-function modeFilter(lab,w,h,K){
+function modeFilter(lab,w,h,K,R){
+  R=R||1;
   const out=new Int16Array(lab),cnt=new Int32Array(K);
-  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){
+  for(let y=R;y<h-R;y++)for(let x=R;x<w-R;x++){
     const i=y*w+x;
     cnt.fill(0);
-    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)cnt[lab[(y+dy)*w+(x+dx)]]++;
+    for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++)cnt[lab[(y+dy)*w+(x+dx)]]++;
     let bi=lab[i],bn=cnt[bi];
     for(let k=0;k<K;k++)if(cnt[k]>bn){bn=cnt[k];bi=k}
     out[i]=bi;
@@ -2527,6 +2579,29 @@ function chaikin(pts,iters){
     p=out;
   }
   return p;
+}
+
+function boxBlur(src,w,h,R){
+  const tmp=new Float32Array(w*h),out=new Float32Array(w*h);
+  for(let y=0;y<h;y++){
+    let sum=0,cnt=0;
+    for(let x=0;x<w;x++){
+      sum+=src[y*w+x];cnt++;
+      if(x>R)sum-=src[y*w+x-R-1];
+      if(x>=R)tmp[y*w+x]=sum/cnt;
+    }
+    for(let x=0;x<Math.min(R,w);x++)tmp[y*w+x]=tmp[y*w+Math.min(R,w-1)];
+  }
+  for(let x=0;x<w;x++){
+    let sum=0,cnt=0;
+    for(let y=0;y<h;y++){
+      sum+=tmp[y*w+x];cnt++;
+      if(y>R)sum-=tmp[(y-R-1)*w+x];
+      if(y>=R)out[y*w+x]=sum/cnt;
+    }
+    for(let y=0;y<Math.min(R,h);y++)out[y*w+x]=out[Math.min(R,h-1)*w+x];
+  }
+  return out;
 }
 
 
@@ -2680,7 +2755,7 @@ function paintPlayback(t0){
   let pos;
   if(!isDraw){
     const prevEnd=i>0?A2S(objEnd(logo.objs[i-1])):ctrl;
-    const p=clamp(local/(SLOT*0.62),0,1);
+    const p=clamp(local/(SLOT*0.68),0,1);
     pos=p>=1?ctrl:travel(prevEnd,ctrl,p,0.5);
     if(local>SLOT*0.94){
       const k=(local-SLOT*0.94)/(SLOT*0.06);
@@ -2688,7 +2763,7 @@ function paintPlayback(t0){
     }
   }else{
     const tipS=A2S(tipAt(o,frac));
-    pos=frac<0.28?travel(ctrl,startS,frac/0.28,0.5):travel(startS,tipS,(frac-0.28)/0.72,0.2);
+    pos=frac<0.42?travel(ctrl,startS,frac/0.42,0.5):travel(startS,tipS,(frac-0.42)/0.58,0.2);
   }
   paintCursor(pos);
   CUR=pos;
