@@ -2385,20 +2385,22 @@ function findFace(img){
   const c=best.c;
   const bw=(c.maxx-c.minx+1),bh=(c.maxy-c.miny+1);
   const yLim=c.miny+bh*0.40;
-  let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9,n2=0;
+  const xs=[],ys=[];
   for(const q of c.px){
     const x=q%w,y=(q-x)/w;
     if(y>yLim)continue;
-    n2++;
-    if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+    xs.push(x);ys.push(y);
   }
-  if(n2<20){x0=c.minx;x1=c.maxx;y0=c.miny;y1=Math.min(c.maxy,c.miny+bh*0.4)}
+  if(xs.length<20)return {x:c.minx/sc,y:c.miny/sc,w:(c.maxx-c.minx+1)/sc,h:Math.min(c.maxy-c.miny+1,(c.maxx-c.minx+1)*1.2)/sc};
+  xs.sort((a,b)=>a-b);ys.sort((a,b)=>a-b);
+  const pct=(arr,p2)=>arr[Math.max(0,Math.min(arr.length-1,Math.round((arr.length-1)*p2)))];
+  const x0=pct(xs,0.15),x1=pct(xs,0.85),y0=pct(ys,0.04),y1=pct(ys,0.96);
   const fw=Math.max(6,x1-x0+1),fh=Math.max(6,y1-y0+1);
   return {x:x0/sc,y:y0/sc,w:fw/sc,h:fh/sc};
 }
 function expandCrop(face,img){
   const cx=face.x+face.w/2,cy=face.y+face.h/2;
-  let cw=Math.max(face.w*2.4,face.h*2.2,img.width*0.26);
+  let cw=Math.max(face.w*2.1,face.h*2.0,img.width*0.24);
   let ch=cw*1.28;
   let x=cx-cw/2,y=cy-ch*0.34;
   if(x<0)x=0; if(y<0)y=0;
@@ -2433,7 +2435,7 @@ function cartoonWithFace(img,opts){
   const crop=expandCrop(face,img);
   const bg=frameBg(img,crop);
   const dest={x:0,y:0,w:AR,h:AR};
-  const r=cartoonize(img,Object.assign({},opts,{crop,dest,face,bgHex:bg,maxSide:760,colors:opts.colors||8,mergeTol:12,minRegion:opts.minRegion||0.0035}));
+  const r=cartoonize(img,Object.assign({},opts,{crop,dest,face,avatar:opts.avatar!==false,bgHex:bg,maxSide:760,colors:opts.colors||7,mergeTol:12,minRegion:opts.minRegion||0.008}));
   const bgObj=mkPath(rectSubs(0,0,AR,AR,0),{name:'خلفية',fill:bg,stroke:null,width:0});
   bgObj.tool='rect';bgObj.grad=null;
   const objs=[bgObj].concat(r.objs);
@@ -2669,7 +2671,7 @@ function cartoonize(img,opts){
   const lines=[];
   {
     const loops=boundaryLoops(lab,w,h);
-    const strokeW=Math.max(4,AR*0.0042);
+    const strokeW=Math.max(5,AR*0.0085);
     for(const lp of loops){
       if(lp.length<8)continue;
       let pts=lp.map(toArt);
@@ -2706,8 +2708,135 @@ function cartoonize(img,opts){
       if(cy2<topLim)lines.splice(i,1);
     }
   }
+  // 6a2) خلفية واحدة مسطّحة + شعر بلون واحد
+  if(opts.face){
+    const edge=Math.max(2,fit*2);
+    const lumOf=hex=>{
+      if(!hex||hex[0]!=='#')return 128;
+      return 0.299*parseInt(hex.slice(1,3),16)+0.587*parseInt(hex.slice(3,5),16)+0.114*parseInt(hex.slice(5,7),16);
+    };
+    const touches=f=>f.nodes.some(p=>{
+      if(p.y<dest.y+edge)return true;
+      if(p.y<dest.y+dest.h*0.62&&(p.x<dest.x+edge||p.x>dest.x+dest.w-edge))return true;
+      return false;
+    });
+    const border=fills.filter(touches).sort((a,b)=>b.area-a.area);
+    if(border.length){
+      const bg2=border[0].hex;
+      for(const f of border)f.hex=bg2;
+    }
+    const cands=fills.filter(f=>{
+      if(f.hair||touches(f))return false;
+      const c2=f.nodes.reduce((a,p)=>({x:a.x+p.x/f.nodes.length,y:a.y+p.y/f.nodes.length}),{x:0,y:0});
+      return c2.y<dest.y+dest.h*0.42&&lumOf(f.hex)<120;
+    }).sort((a,b)=>b.area-a.area);
+    if(cands.length){
+      const hairHex='#241d1a';
+      cands.forEach((f,i)=>{if(i<3||f.area>dest.w*dest.h*0.01)f.hex=hairHex});
+    }
+  }
+  // 6b-avatar) وش مرسوم هندسيًا: عيون وأنف وبؤ ووش واحد نضيف
+  let faces=null;
+  if(opts.face&&opts.crop&&opts.avatar){
+    const F=opts.face,C=opts.crop;
+    const fx0=(F.x-C.x)/C.w*w,fy0=(F.y-C.y)/C.h*h;
+    const fx1=(F.x+F.w-C.x)/C.w*w,fy1=(F.y+F.h-C.y)/C.h*h;
+    const fw=fx1-fx0,fh=fy1-fy0,fcx=(fx0+fx1)/2;
+    const med=arr=>{if(!arr.length)return 0;arr.sort((a2,b2)=>a2-b2);return arr[Math.floor(arr.length/2)]};
+    const sample=(x0,x1,y0,y1,fn)=>{
+      const rs=[],gs=[],bs=[];
+      for(let y=Math.max(0,Math.floor(y0));y<Math.min(h,Math.ceil(y1));y++)
+        for(let x=Math.max(0,Math.floor(x0));x<Math.min(w,Math.ceil(x1));x++){
+          const i=y*w+x;if(fn&&!fn(i,x,y))continue;
+          rs.push(sm[i*3]);gs.push(sm[i*3+1]);bs.push(sm[i*3+2]);
+        }
+      return [med(rs),med(gs),med(bs)];
+    };
+    // ألوان
+    const sk=sample(fcx-fw*0.22,fcx+fw*0.22,fy0+fh*0.48,fy0+fh*0.64);
+    const skinHex=hexOf(sk[0],sk[1],sk[2]);
+    let hr=[0,0,0];
+    {
+      const ls=[];
+      for(let y=Math.max(0,Math.floor(fy0-fh*0.26));y<Math.min(h,Math.ceil(fy0+fh*0.16));y++)
+        for(let x=Math.max(0,Math.floor(fcx-fw*0.46));x<Math.min(w,Math.ceil(fcx+fw*0.46));x++){
+          const i=y*w+x;ls.push(0.299*sm[i*3]+0.587*sm[i*3+1]+0.114*sm[i*3+2]);
+        }
+      ls.sort((a2,b2)=>a2-b2);
+      const lim=ls.length?ls[Math.floor(ls.length*0.30)]+6:60;
+      const rs2=[],gs2=[],bs2=[];
+      for(let y=Math.max(0,Math.floor(fy0-fh*0.26));y<Math.min(h,Math.ceil(fy0+fh*0.16));y++)
+        for(let x=Math.max(0,Math.floor(fcx-fw*0.46));x<Math.min(w,Math.ceil(fcx+fw*0.46));x++){
+          const i=y*w+x;const L2=0.299*sm[i*3]+0.587*sm[i*3+1]+0.114*sm[i*3+2];
+          if(L2<=lim){rs2.push(sm[i*3]);gs2.push(sm[i*3+1]);bs2.push(sm[i*3+2])}
+        }
+      if(rs2.length)hr=[med(rs2)*0.85,med(gs2)*0.85,med(bs2)*0.85];
+    }
+    const hairHex=hr[0]||hr[1]||hr[2]?hexOf(hr[0],hr[1],hr[2]):'#241d1a';
+    // أحمر الشفايف = أشد بكسل حمرة في شريط البؤ
+    let best=null,bestRed=-1e9;
+    for(let y=Math.max(0,Math.floor(fy0+fh*0.68));y<Math.min(h,Math.ceil(fy0+fh*0.84));y++)
+      for(let x=Math.max(0,Math.floor(fcx-fw*0.28));x<Math.min(w,Math.ceil(fcx+fw*0.28));x++){
+        const i=y*w+x;const red=sm[i*3]-sm[i*3+1];
+        if(red>bestRed){bestRed=red;best=[sm[i*3],sm[i*3+1],sm[i*3+2]]}
+      }
+    const lipHex=best?hexOf(best[0],best[1],best[2]):hexOf(sk[0]*0.72,sk[1]*0.58,sk[2]*0.56);
+    const shHex=hexOf(sk[0]*0.88,sk[1]*0.85,sk[2]*0.85);
+    const brHex=hexOf(Math.min(255,hr[0]*0.92||60),Math.min(255,hr[1]*0.92||50),Math.min(255,hr[2]*0.92||46));
+    const inFace=(x,y)=>{const dx=(x-fcx)/(fw*0.52),dy=(y-(fy0+fh*0.50))/(fh*0.54);return dx*dx+dy*dy<=1};
+    const centroid=nodes=>{let cx=0,cy=0;for(const p2 of nodes){cx+=p2.x;cy+=p2.y}return [cx/nodes.length,cy/nodes.length]};
+    const toCrop=(x,y)=>[(x-ox)/fit,(y-oy)/fit];
+    for(let i=lines.length-1;i>=0;i--){const c2=centroid(lines[i].nodes);const q=toCrop(c2[0],c2[1]);if(inFace(q[0],q[1]))lines.splice(i,1)}
+    for(let i=fills.length-1;i>=0;i--){
+      const f=fills[i];if(f.semantic||f.hair)continue;
+      const c2=centroid(f.nodes);const q=toCrop(c2[0],c2[1]);
+      if(inFace(q[0],q[1]))fills.splice(i,1);
+    }
+    const ell=(cxp,cyp,rx,ry,col,K2)=>{K2=K2||18;const nodes=[];
+      for(let k=0;k<K2;k++){const a2=Math.PI*2*k/K2;const q=toArt([cxp+Math.cos(a2)*rx,cyp+Math.sin(a2)*ry]);
+        nodes.push({x:q.x,y:q.y,ix:null,iy:null,ox:null,oy:null})}
+      fills.push({nodes,tool:'ellipse',hex:col,area:1,feature:true,rect:{x:0,y:0,w:0,h:0}})};
+    // وش واحد
+    const poly=[];
+    const N=30;
+    for(let k=0;k<N;k++){
+      const a2=Math.PI*2*k/N;
+      const s2=Math.sin(a2),c2=Math.cos(a2);
+      let px=fcx+c2*fw*0.53,py=(fy0+fh*0.50)+s2*fh*0.53;
+      if(s2>0){px=fcx+c2*fw*0.53*(1-0.40*s2);py=(fy0+fh*0.50)+s2*fh*0.55}
+      const q=toArt([px,py]);poly.push({x:q.x,y:q.y,ix:null,iy:null,ox:null,oy:null});
+    }
+    faces={poly:poly,skinHex:skinHex};
+    // شعر: كتلة فوق الراس لو التتبع ملقاش كتلة
+    if(true){
+      const cap=[];
+      const cyc=fy0+fh*0.30;
+      for(let k=0;k<=28;k++){
+        const a2=Math.PI+Math.PI*k/28;
+        const px=fcx+Math.cos(a2)*fw*0.63,py=cyc+Math.sin(a2)*fh*0.60;
+        const q=toArt([px,py]);cap.push({x:q.x,y:q.y,ix:null,iy:null,ox:null,oy:null});
+      }
+      const rq=toArt([fcx+fw*0.63,fy0+fh*0.72]);
+      cap.push({x:rq.x,y:rq.y,ix:null,iy:null,ox:null,oy:null});
+      const lq=toArt([fcx-fw*0.63,fy0+fh*0.72]);
+      cap.push({x:lq.x,y:lq.y,ix:null,iy:null,ox:null,oy:null});
+      fills.unshift({nodes:cap,tool:'pen',hex:hairHex,area:1e6,hair:true,semantic:true,rect:{x:0,y:0,w:0,h:0}});
+    }
+    // ملامح
+    const eyY=fy0+fh*0.44,eyDx=fw*0.21;
+    for(const sgn of [-1,1]){
+      const ex=fcx+sgn*eyDx;
+      ell(ex,eyY,fw*0.105,fh*0.052,'#f6f1ea',20);       // بياض العين
+      ell(ex,eyY+fh*0.004,fw*0.048,fh*0.040,'#3a2b26',18); // البؤبؤ
+      ell(ex-fw*0.016,eyY-fh*0.012,fw*0.014,fh*0.011,'#ffffff',10);
+      ell(ex,eyY-fh*0.105,fw*0.115,fh*0.016,brHex,14);  // الحاجب
+    }
+    ell(fcx-fw*0.015,fy0+fh*0.60,fw*0.055,fh*0.075,shHex,16);  // ظل المنخير
+    ell(fcx,fy0+fh*0.765,fw*0.115,fh*0.026,lipHex,18);         // البؤ
+  }
   // 6b) الوش: ملامح مبسّطة بدل تتبع الضوضاء
-  if(opts.face&&opts.crop){
+  let faces2=null;
+  if(opts.face&&opts.crop&&!opts.avatar){
     const F=opts.face,C=opts.crop;
     const fx0=(F.x-C.x)/C.w*w,fy0=(F.y-C.y)/C.h*h;
     const fx1=(F.x+F.w-C.x)/C.w*w,fy1=(F.y+F.h-C.y)/C.h*h;
@@ -2768,10 +2897,108 @@ function cartoonize(img,opts){
       fills.push({nodes,tool:'ellipse',hex:hexOf(dark2[0],dark2[1],dark2[2]),area:c.area,feature:true,
         rect:{x:ctr.x-r1*fit,y:ctr.y-r2*fit,w:r1*2*fit,h:r2*2*fit}});
     }
-    // الشعر: كتلة واحدة بدل خصلات
+    // ---- طبقة بشرة الوش: شكل واحد نضيف ----
+    let facePoly=null,skinHex=null,shadowHex=null;
     {
-      const hx0=Math.max(0,Math.floor(fx0-(fx1-fx0)*0.40)),hx1=Math.min(w,Math.ceil(fx1+(fx1-fx0)*0.40));
-      const hy0=Math.max(0,Math.floor(fy0-(fy1-fy0)*1.20)),hy1=Math.min(h,Math.ceil(fy0+(fy1-fy0)*0.45));
+      const ex0=Math.max(0,Math.floor(fx0)),ex1=Math.min(w,Math.ceil(fx1));
+      const ey0=Math.max(0,Math.floor(fy0)),ey1=Math.min(h,Math.ceil(fy1));
+      const sm2=new Uint8Array(w*h);
+      const skinPx=[];
+      for(let y=ey0;y<ey1;y++)for(let x=ex0;x<ex1;x++){
+        const i=y*w+x;
+        const R=sm[i*3],G=sm[i*3+1],B=sm[i*3+2];
+        const Y=0.299*R+0.587*G+0.114*B;
+        const Cb=128-0.168736*R-0.331264*G+0.5*B;
+        const Cr=128+0.5*R-0.418688*G-0.081312*B;
+        if(Y>55&&Cb>76&&Cb<128&&Cr>132&&Cr<174){sm2[i]=1;skinPx.push(i)}
+      }
+      if(false&&skinPx.length>faceArea*0.08){
+        if(opts.debug)window.__SKIN=dbgURL(i=>sm2[i]?[255,0,0]:[sm[i*3]*0.35,sm[i*3+1]*0.35,sm[i*3+2]*0.35],w,h);
+        const cs2=connected(sm2,w,h).sort((a,b)=>b.area-a.area);
+        const fc=cs2[0];
+        const fm=new Uint8Array(w*h);
+        for(const q of fc.px)fm[q]=1;
+        // ملء الفتحات جوه مستطيل الوش
+        const seen=new Uint8Array(w*h),stack=[];
+        for(let x=ex0;x<ex1;x++){stack.push(ey0*w+x);stack.push((ey1-1)*w+x)}
+        for(let y=ey0;y<ey1;y++){stack.push(y*w+ex0);stack.push(y*w+ex1-1)}
+        while(stack.length){
+          const i=stack.pop();const x=i%w,y=(i-x)/w;
+          if(x<ex0||x>=ex1||y<ey0||y>=ey1)continue;
+          if(seen[i]||fm[i])continue;
+          seen[i]=1;stack.push(i-1,i+1,i-w,i+w);
+        }
+        for(let y=ey0;y<ey1;y++)for(let x=ex0;x<ex1;x++){const i=y*w+x;if(!fm[i]&&!seen[i])fm[i]=1}
+        const ecx=(fx0+fx1)/2,ecy=(fy0+fy1)/2,erx=(fx1-fx0)*0.56,ery=(fy1-fy0)*0.62;
+        for(let y=ey0;y<ey1;y++)for(let x=ex0;x<ex1;x++){
+          const i=y*w+x;if(!fm[i])continue;
+          const dx=(x-ecx)/erx,dy=(y-ecy)/ery;
+          if(dx*dx+dy*dy>1)fm[i]=0;
+        }
+        {
+          const keep=connected(fm,w,h).sort((a,b)=>b.area-a.area)[0];
+          if(keep){fm.fill(0);for(const q of keep.px)fm[q]=1}
+        }
+        // تنعيم الشكل
+        const pol=simplifyPts(traceMS(fm,w,h).sort((a,b)=>b.length-a.length)[0]||[],2.2);
+        let poly=pol;
+        for(let pass=0;pass<5;pass++){
+          const n=poly.length;if(n<8)break;
+          const out=[];
+          for(let k=0;k<n;k++){
+            const a2=poly[(k-1+n)%n],b2=poly[k],c2=poly[(k+1)%n];
+            out.push([(a2[0]+b2[0]*2+c2[0])/4,(a2[1]+b2[1]*2+c2[1])/4]);
+          }
+          poly=out;
+        }
+        poly=simplifyPts(poly,1.6);
+        const bx0=Math.min(...poly.map(p2=>p2[0])),bx1=Math.max(...poly.map(p2=>p2[0]));
+        const by0=Math.min(...poly.map(p2=>p2[1])),by1=Math.max(...poly.map(p2=>p2[1]));
+        const sane=(bx1-bx0)<(fx1-fx0)*1.5&&(by1-by0)<(fy1-fy0)*1.6;
+        if(!sane)poly=null;
+        if(poly){
+          facePoly=poly.map(p2=>toArt(p2));
+          faces={poly:facePoly,skinHex:null};
+        }
+        // لون البشرة = الوسيط
+        const rs=[],gs=[],bs=[];
+        const cx0=fx0+(fx1-fx0)*0.32,cx1=fx1-(fx1-fx0)*0.32;
+        const cy0=fy0+(fy1-fy0)*0.35,cy1=fy1-(fy1-fy0)*0.10;
+        for(let y=Math.max(0,Math.floor(cy0));y<Math.min(h,Math.ceil(cy1));y++)
+          for(let x=Math.max(0,Math.floor(cx0));x<Math.min(w,Math.ceil(cx1));x++){
+            const i=y*w+x;rs.push(sm[i*3]);gs.push(sm[i*3+1]);bs.push(sm[i*3+2]);
+          }
+        const med=a2=>{a2.sort((p2,q2)=>p2-q2);return a2[Math.floor(a2.length/2)]};
+        const sr=med(rs),sg=med(gs),sb=med(bs);
+        skinHex=hexOf(sr,sg,sb);
+        if(faces)faces.skinHex=skinHex;
+        shadowHex=hexOf(sr*0.80,sg*0.76,sb*0.76);
+        // نشيل أي مساحة أو خط جوه الوش
+        const inFace=(x,y)=>{
+          if(!facePoly)return false;
+          let inside=false;
+          for(let i2=0,j2=facePoly.length-1;i2<facePoly.length;j2=i2++){
+            const xi=facePoly[i2].x,yi=facePoly[i2].y,xj=facePoly[j2].x,yj=facePoly[j2].y;
+            if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))inside=!inside;
+          }
+          return inside;
+        };
+        for(let i=lines.length-1;i>=0;i--){
+          const c2=centroid(lines[i].nodes);
+          if(inFace(c2[0],c2[1]))lines.splice(i,1);
+        }
+        for(let i=fills.length-1;i>=0;i--){
+          const f=fills[i];
+          if(f.semantic)continue;
+          const c2=centroid(f.nodes);
+          if(inFace(c2[0],c2[1]))fills.splice(i,1);
+        }
+      }
+    }
+    // ---- الشعر: كتلة واحدة ----
+    if(!opts.avatar){
+      const hx0=Math.max(0,Math.floor(fx0-(fx1-fx0)*0.55)),hx1=Math.min(w,Math.ceil(fx1+(fx1-fx0)*0.55));
+      const hy0=Math.max(0,Math.floor(fy0-(fy1-fy0)*1.30)),hy1=Math.min(h,Math.ceil(fy0+(fy1-fy0)*0.45));
       const hm=new Uint8Array(w*h);
       for(let y=hy0;y<hy1;y++)for(let x=hx0;x<hx1;x++){
         const i=y*w+x;const L2=0.299*sm[i*3]+0.587*sm[i*3+1]+0.114*sm[i*3+2];
@@ -2814,15 +3041,32 @@ function cartoonize(img,opts){
           const c2=centroid(lines[i].nodes);
           if(inHair((c2[0]-ox)/fit,(c2[1]-oy)/fit))lines.splice(i,1);
         }
+        for(let i=fills.length-1;i>=0;i--){
+          const f=fills[i];
+          if(f.semantic)continue;
+          const c2=centroid(f.nodes);
+          if(inHair((c2[0]-ox)/fit,(c2[1]-oy)/fit))fills.splice(i,1);
+        }
+        if(opts.debug)window.__HAIR=dbgURL(i=>cur[i]?[255,0,0]:[sm[i*3]*0.35,sm[i*3+1]*0.35,sm[i*3+2]*0.35],w,h);
         const hp=traceMS(cur,w,h);
         if(hp.length){
           hp.sort((a,b)=>b.length-a.length);
-          let poly=simplifyPts(hp[0],2.6);
-          poly=chaikin(poly,2);
+          let poly=simplifyPts(hp[0],3.0);
+          for(let pass=0;pass<6;pass++){
+            const n=poly.length;if(n<8)break;
+            const out=[];
+            for(let k=0;k<n;k++){
+              const a2=poly[(k-1+n)%n],b2=poly[k],c2=poly[(k+1)%n];
+              out.push([(a2[0]+b2[0]*2+c2[0])/4,(a2[1]+b2[1]*2+c2[1])/4]);
+            }
+            poly=out;
+          }
+          poly=simplifyPts(poly,1.8);
           const nodes=poly.map(p2=>{const a3=toArt(p2);return {x:a3.x,y:a3.y,ix:null,iy:null,ox:null,oy:null}});
-          const colr=domCol.get(hc.L)||[34,28,26];
-          const d3=[Math.min(colr[0],62),Math.min(colr[1],56),Math.min(colr[2],52)];
-          fills.unshift({nodes,tool:'pen',hex:hexOf(d3[0],d3[1],d3[2]),area:hc.area,hair:true,rect:{x:0,y:0,w:0,h:0}});
+          let hr=0,hg=0,hb=0,hn=0;
+          for(let y=hy0;y<hy1;y++)for(let x=hx0;x<hx1;x++){const i2=y*w+x;if(hm[i2]){hr+=sm[i2*3];hg+=sm[i2*3+1];hb+=sm[i2*3+2];hn++}}
+          const d3=hn?[hr/hn*1.05,hg/hn*1.02,hb/hn*1.0]:[40,34,30];
+          fills.unshift({nodes,tool:'pen',hex:hexOf(d3[0],d3[1],d3[2]),area:hc.area,hair:true,semantic:true,rect:{x:0,y:0,w:0,h:0}});
         }
       }
     }
@@ -2893,6 +3137,14 @@ function cartoonize(img,opts){
         }
       }
     }
+  }
+  // 6c) طبقة الوش فوق الشعر وتحت الملامح
+  if(faces && faces.poly && faces.skinHex){
+    const nodes=faces.poly.map(p2=>({x:p2.x,y:p2.y,ix:null,iy:null,ox:null,oy:null}));
+    const faceObj={nodes,tool:'pen',hex:faces.skinHex,area:1e9,semantic:true,rect:{x:0,y:0,w:0,h:0}};
+    const firstFeature=fills.findIndex(f=>f.feature);
+    if(firstFeature>=0)fills.splice(firstFeature,0,faceObj);
+    else fills.push(faceObj);
   }
   // 7) ترتيب الرسم: المساحات الكبيرة الأول، وبعدها الخطوط فوق
   const out=[];
